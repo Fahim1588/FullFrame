@@ -1,0 +1,147 @@
+name: 'Setup Selenium and SMB'
+description: 'Configures Selenium container and SMB connection with staggered timing'
+inputs:
+  job-name:
+    description: 'Job name (e.g., PL1, PL2)'
+    required: true
+  delay-seconds:
+    description: 'Delay before starting setup'
+    required: true
+  selenium-port:
+    description: 'Port for Selenium container'
+    required: true
+  test-suite:
+    description: 'Test suite to run (e.g., prod1.xml)'
+    required: true
+  smb-username:
+    description: 'SMB username'
+    required: true
+  smb-password:
+    description: 'SMB password'
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Staggered delay
+      shell: bash
+      run: |
+        if [ "${{ inputs.delay-seconds }}" != "0" ]; then
+          echo "${{ inputs.job-name }}: Waiting ${{ inputs.delay-seconds }} seconds..."
+          sleep ${{ inputs.delay-seconds }}
+        fi
+
+    - name: Docker Resource Management and Selenium Setup
+      shell: bash
+      run: |
+        echo "${{ inputs.job-name }}: Setting up Selenium on port ${{ inputs.selenium-port }}..."
+        
+        # Step 1: Kill any container using this specific job name
+        echo "Cleaning up any existing selenium-${{ inputs.job-name }} container..."
+        docker rm -f selenium-${{ inputs.job-name }} 2>/dev/null || true
+        
+        # Step 2: Find and kill any container using this port (critical for preventing port conflicts)
+        echo "Checking for containers using port ${{ inputs.selenium-port }}..."
+        CONTAINER_ON_PORT=$(docker ps -q --filter "publish=${{ inputs.selenium-port }}")
+        if [ ! -z "$CONTAINER_ON_PORT" ]; then
+          echo "Found container(s) using port ${{ inputs.selenium-port }}, removing..."
+          docker rm -f $CONTAINER_ON_PORT || true
+        fi
+        
+        # Skip expensive cleanup - targeted cleanup above is sufficient
+        docker system df
+        
+        # Pull with retry (reduced delays)
+        for attempt in 1 2; do
+          if docker pull selenium/standalone-chrome:latest; then 
+            echo "✅ Image pulled successfully"
+            break
+          fi
+          [ $attempt -eq 2 ] && exit 1
+          sleep 3
+        done
+        
+        # Start container
+        echo "Starting Selenium container on port ${{ inputs.selenium-port }}..."
+        docker run -d \
+          --name selenium-${{ inputs.job-name }} \
+          --shm-size=2g \
+          --memory=2g \
+          --cpus=1.0 \
+          -p ${{ inputs.selenium-port }}:4444 \
+          selenium/standalone-chrome:latest
+        
+        # Verify container started successfully
+        if ! docker ps | grep -q "selenium-${{ inputs.job-name }}"; then
+          echo "❌ ERROR: Container failed to start"
+          echo "Docker logs:"
+          docker logs selenium-${{ inputs.job-name }} 2>&1 || true
+          echo "Containers currently using port ${{ inputs.selenium-port }}:"
+          docker ps --filter "publish=${{ inputs.selenium-port }}" || true
+          exit 1
+        fi
+        echo "✅ Container selenium-${{ inputs.job-name }} started successfully"
+        
+        # Health check (faster polling, 30s max)
+        for i in {1..20}; do
+          if curl -f http://localhost:${{ inputs.selenium-port }}/wd/hub/status 2>/dev/null; then
+            echo "✅ ${{ inputs.job-name }} Selenium ready"
+            break
+          fi
+          [ $i -eq 20 ] && { echo "❌ Timeout"; docker logs selenium-${{ inputs.job-name }}; exit 1; }
+          sleep 1.5
+        done
+
+    - name: Ensure smbclient is installed
+      shell: bash
+      run: |
+        if ! command -v smbclient &> /dev/null; then
+          echo "Installing smbclient..."
+          sudo sed -i 's|http://archive.ubuntu.com/ubuntu/|http://azure.archive.ubuntu.com/ubuntu/|g' /etc/apt/sources.list
+          for i in {1..3}; do
+            sudo apt-get update && sudo apt-get install -y smbclient cifs-utils && break
+            [ $i -eq 3 ] && exit 1
+            sleep 5
+          done
+        fi
+        smbclient --version
+
+    - name: Copy test data from SMB share using smbclient
+      shell: bash
+      run: |
+        echo "${{ inputs.job-name }}: Copying test data from SMB share using smbclient..."
+        mkdir -p src/test/resources/Data
+        
+        # Fast direct file copy - only copy A1RiskData.xlsx (the only file we need)
+        cd src/test/resources/Data
+        
+        echo "Copying A1RiskData.xlsx directly..."
+        if smbclient //aladfs303fs.risk.regn.net/GovtQA_ShareDrive \
+          -U "${{ inputs.smb-username }}%${{ inputs.smb-password }}" \
+          --option='client min protocol=SMB2' \
+          --option='client max protocol=SMB3' \
+          -c "cd AOneRiskUI/Data; get A1RiskData.xlsx"; then
+          echo "✅ A1RiskData.xlsx copied successfully"
+        else
+          echo "❌ Failed to copy A1RiskData.xlsx, retrying once..."
+          if smbclient //aladfs303fs.risk.regn.net/GovtQA_ShareDrive \
+            -U "${{ inputs.smb-username }}%${{ inputs.smb-password }}" \
+            --option='client min protocol=SMB2' \
+            -c "cd AOneRiskUI/Data; get A1RiskData.xlsx"; then
+            echo "✅ A1RiskData.xlsx copied successfully on retry"
+          else
+            echo "❌ CRITICAL: Failed to copy A1RiskData.xlsx after retry"
+            exit 1
+          fi
+        fi
+        
+        cd -
+        
+        # Verify copied data
+        if [ -f "src/test/resources/Data/A1RiskData.xlsx" ]; then
+          echo "✅ A1RiskData.xlsx found:"
+          ls -lh src/test/resources/Data/A1RiskData.xlsx
+        else
+          echo "❌ CRITICAL: A1RiskData.xlsx not found after copy"
+          exit 1
+        fi

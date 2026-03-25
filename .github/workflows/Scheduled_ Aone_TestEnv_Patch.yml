@@ -1,0 +1,177 @@
+# .github/workflows/Scheduled_Aone_TestEnv_Patch.yml
+#
+# Purpose: Run AccurintOne QA test suites using Akeyless credentials fetched
+#          via GitHub OIDC. Runs all 4 suites in parallel (matrix strategy).
+#
+# Schedule: Every Friday at 1:00 PM EST (18:00 UTC)
+#
+# Key points:
+#   - Runs patch_cert1.xml through patch_cert4.xml as separate parallel jobs.
+#   - Each matrix entry gets its own Selenium port to avoid port conflicts.
+#   - fail-fast: false keeps remaining jobs running if one suite fails.
+#   - `permissions: id-token: write` lets each job request a fresh OIDC token.
+#   - AKEYLESS_ACCESS_ID must be stored as a GitHub Actions Secret in
+#     Settings → Secrets and variables → Actions → Secrets tab.
+#
+# ⚠️  This file MUST exist on the default branch (main) for the schedule
+#     and the "Run workflow" button to be active.
+
+name: Scheduled_Aone_TestEnv_Patch
+
+on:
+  schedule:
+    - cron: '0 14 * * 1,3,5'
+  workflow_dispatch:         # Also allows manual trigger from the Actions UI at any time
+    inputs:
+      cert_path:
+        description: 'Akeyless path for the cert static secret'
+        required: false
+        type: string
+        default: '/government/qa-automation/dev/accurint1/cert'
+      secret_version:
+        description: 'Secret version to fetch (0 = latest, 1-5 = specific version)'
+        required: false
+        type: string
+        default: '0'
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  run-multi-suite-test:
+    name: AccurintOne (${{ matrix.job_name }})
+    runs-on: [alpha]
+    continue-on-error: true      # top-level workflow stays ✅ even if individual jobs fail; runner issues still show ❌
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    strategy:
+      fail-fast: false             # keep remaining matrix jobs running on failure
+      matrix:
+        include:
+          # Define parallel runs here. Update 'suite', 'username_key', and 'password_key' as needed
+          - suite: patch_cert1.xml
+            job_name: PL1
+            selenium_port: '4441'
+            label: a1cert1
+            timeout_minutes: 90
+            username_key: a1test1
+            password_key: pwdA1QATest1
+
+          - suite: patch_cert2.xml
+            job_name: PL2
+            selenium_port: '4442'
+            label: a1cert2
+            timeout_minutes: 90
+            username_key: a1test2
+            password_key: pwdA1QATest2
+
+          - suite: patch_cert3.xml
+            job_name: PL3
+            selenium_port: '4443'
+            label: a1cert3
+            timeout_minutes: 90
+            username_key: a1test3
+            password_key: pwdA1QATest3
+
+          - suite: patch_cert4.xml
+            job_name: PL4
+            selenium_port: '4444'
+            label: a1cert4
+            timeout_minutes: 90
+            username_key: a1test4
+            password_key: pwdA1QATest4
+
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github
+            pom.xml
+            src
+            testsuites
+            testng.xml
+          sparse-checkout-cone-mode: true
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '21'
+          cache: maven
+
+      - uses: stCarolas/setup-maven@d90de66ecf51a6cb04a69a10b0ffd2b6effcb8f6
+        with:
+          maven-version: 3.9.9
+
+      - name: Setup Selenium and Test Data
+        uses: ./.github/actions/setup-selenium-smb
+        with:
+          job-name: ${{ matrix.job_name }}
+          delay-seconds: '15'
+          selenium-port: ${{ matrix.selenium_port }}
+          test-suite: ${{ matrix.suite }}
+          smb-username: ${{ secrets.SUSERNAME }}
+          smb-password: ${{ secrets.SPASSWORD }}
+
+      - name: Fetch Akeyless credentials
+        id: akeyless
+        uses: ./.github/actions/fetch-akeyless-cert
+        with:
+          akeyless-access-id: ${{ secrets.AKEYLESS_ACCESS_ID }}
+          cert-path: ${{ github.event.inputs.cert_path || '/government/qa-automation/dev/accurint1/cert' }}
+          secret-version: ${{ github.event.inputs.secret_version || '0' }}
+          username-key: ${{ matrix.username_key }}
+          password-key: ${{ matrix.password_key }}
+
+      - name: Validate and sanitize credentials
+        shell: bash
+        env:
+          A1_USERNAME_RAW: ${{ steps.akeyless.outputs.username }}
+          A1_PASSWORD_RAW: ${{ steps.akeyless.outputs.password }}
+        run: |
+          set -euo pipefail
+
+          A1_USERNAME="$(printf '%s' "${A1_USERNAME_RAW:-}" | tr -d '\r' | xargs)"
+          A1_PASSWORD="$(printf '%s' "${A1_PASSWORD_RAW:-}" | tr -d '\r')"
+
+          if [[ -z "$A1_USERNAME" || -z "$A1_PASSWORD" ]]; then
+            echo "Akeyless returned empty username or password; failing fast before Selenium login"
+            exit 1
+          fi
+
+          echo "::add-mask::$A1_USERNAME"
+          echo "::add-mask::$A1_PASSWORD"
+          {
+            echo "A1_USERNAME=$A1_USERNAME"
+            echo "A1_PASSWORD=$A1_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+          echo "Credential validation passed (username length=${#A1_USERNAME}, password length=${#A1_PASSWORD})"
+
+      - name: Run ${{ matrix.suite }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mvn clean -q test \
+            -DCiCd="true" \
+            -DSeleniumGrid="false" \
+            -Dheadless="true" \
+            -DEnvironment="QA" \
+            -Durl="https://aone-test-web.usgov-accurintone-dev.azuregov.lnrsg.io/" \
+            -DuserName="${A1_USERNAME}" \
+            -Dpassword="${A1_PASSWORD}" \
+            -Dthreads=1 \
+            -DsuiteName="testsuites/${{ matrix.suite }}" \
+            -Dbrowser="chrome" \
+            -Dselenium.hub.url="http://localhost:${{ matrix.selenium_port }}/"
+
+      - name: Upload test report (${{ matrix.suite }})
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Accurint1Test-${{ matrix.label }}
+          path: target/reports
+          retention-days: 30

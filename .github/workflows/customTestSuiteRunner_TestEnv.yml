@@ -1,0 +1,152 @@
+# .github/workflows/test-akeyless-multi-suite.yml
+#
+# Purpose: Validate that Akeyless credentials can be fetched via GitHub OIDC
+#          and used to run multiple test suites in parallel (matrix strategy).
+#
+# Key points:
+#   - Runs cert1.xml, cert2.xml, and cert3.xml as separate parallel jobs.
+#   - Each matrix entry gets its own Selenium port to avoid port conflicts.
+#   - fail-fast: false keeps remaining jobs running if one suite fails.
+#   - `permissions: id-token: write` lets each job request a fresh OIDC token.
+#   - AKEYLESS_ACCESS_ID must be stored as a GitHub Actions Secret in
+#     Settings → Secrets and variables → Actions → Secrets tab.
+#
+# Trigger: GitHub Actions UI → "Run workflow" button, or push to branch when
+#          this file changes.
+
+name: Custom Test Suite Runner_TestEnv
+
+on:
+  push:
+    branches-ignore:
+      - master
+  workflow_dispatch:
+    inputs:
+      cert_path:
+        description: 'Akeyless path for the cert static secret'
+        required: false
+        type: string
+        default: '/government/qa-automation/dev/accurint1/cert'
+      secret_version:
+        description: 'Secret version to fetch (0 = latest, 1-5 = specific version)'
+        required: false
+        type: string
+        default: '0'
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  run-multi-suite-test:
+    name: AccurintOne (${{ matrix.job_name }})
+    runs-on: [alpha]
+    continue-on-error: true      # top-level workflow stays ✅ even if individual jobs fail; runner issues still show ❌
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    strategy:
+      fail-fast: false             # keep remaining matrix jobs running on failure
+      matrix:
+        include:
+          # Define parallel runs here. Update 'suite', 'username_key', and 'password_key' as needed
+          - suite: customTestSuite_TestEnv.xml
+            job_name: TestEnv
+            selenium_port: '4441'
+            label: a1cert1
+            timeout_minutes: 90
+            username_key: a1test1
+            password_key: pwdA1QATest1
+
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github
+            pom.xml
+            src
+            testsuites
+            testng.xml
+          sparse-checkout-cone-mode: true
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '21'
+          cache: maven
+
+      - uses: stCarolas/setup-maven@d90de66ecf51a6cb04a69a10b0ffd2b6effcb8f6
+        with:
+          maven-version: 3.9.9
+
+      - name: Setup Selenium and Test Data
+        uses: ./.github/actions/setup-selenium-smb
+        with:
+          job-name: ${{ matrix.job_name }}
+          delay-seconds: '15'
+          selenium-port: ${{ matrix.selenium_port }}
+          test-suite: ${{ matrix.suite }}
+          smb-username: ${{ secrets.SUSERNAME }}
+          smb-password: ${{ secrets.SPASSWORD }}
+
+      - name: Fetch Akeyless credentials
+        id: akeyless
+        uses: ./.github/actions/fetch-akeyless-cert
+        with:
+          akeyless-access-id: ${{ secrets.AKEYLESS_ACCESS_ID }}
+          cert-path: ${{ github.event.inputs.cert_path || '/government/qa-automation/dev/accurint1/cert' }}
+          secret-version: ${{ github.event.inputs.secret_version || '0' }}
+          username-key: ${{ matrix.username_key }}
+          password-key: ${{ matrix.password_key }}
+
+      - name: Validate and sanitize credentials
+        shell: bash
+        env:
+          A1_USERNAME_RAW: ${{ steps.akeyless.outputs.username }}
+          A1_PASSWORD_RAW: ${{ steps.akeyless.outputs.password }}
+        run: |
+          set -euo pipefail
+
+          A1_USERNAME="$(printf '%s' "${A1_USERNAME_RAW:-}" | tr -d '\r' | xargs)"
+          A1_PASSWORD="$(printf '%s' "${A1_PASSWORD_RAW:-}" | tr -d '\r')"
+
+          if [[ -z "$A1_USERNAME" || -z "$A1_PASSWORD" ]]; then
+            echo "Akeyless returned empty username or password; failing fast before Selenium login"
+            exit 1
+          fi
+
+          echo "::add-mask::$A1_USERNAME"
+          echo "::add-mask::$A1_PASSWORD"
+          {
+            echo "A1_USERNAME=$A1_USERNAME"
+            echo "A1_PASSWORD=$A1_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+          echo "Credential validation passed (username length=${#A1_USERNAME}, password length=${#A1_PASSWORD})"
+
+      - name: Run ${{ matrix.suite }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mvn clean -q test \
+            -DCiCd="true" \
+            -DSeleniumGrid="false" \
+            -Dheadless="true" \
+            -DEnvironment="QA" \
+            -Durl="https://aone-test-web.usgov-accurintone-dev.azuregov.lnrsg.io/" \
+            -DuserName="${A1_USERNAME}" \
+            -Dpassword="${A1_PASSWORD}" \
+            -Dthreads=1 \
+            -DsuiteName="testsuites/${{ matrix.suite }}" \
+            -Dbrowser="chrome" \
+            -Dselenium.hub.url="http://localhost:${{ matrix.selenium_port }}/"
+
+      - name: Upload test report (${{ matrix.suite }})
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Accurint1Test-${{ matrix.job_name }}
+          path: target/reports
+          retention-days: 30

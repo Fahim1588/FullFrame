@@ -1,0 +1,155 @@
+name: Fetch Akeyless Cert Credentials
+description: >
+  Authenticates to Akeyless via GitHub OIDC JWT, fetches a static cert secret,
+  and parses it to produce username and password outputs.
+
+inputs:
+  akeyless-access-id:
+    description: 'Akeyless access ID (p-xxxxx format)'
+    required: true
+  cert-path:
+    description: 'Akeyless path for the cert static secret'
+    required: true   # Changed to true to force teams to provide their explicit path
+  secret-version:
+    description: 'Secret version to fetch (0 = latest)'
+    required: false
+    default: '0'
+  akeyless-api-url:
+    description: 'Akeyless API base URL'
+    required: false
+    default: 'https://api.akeyless.io'
+  oidc-audience:
+    description: 'OIDC audience claimed in the GitHub-issued JWT. Must match the audience configured in your Akeyless GitHub OIDC access role.'
+    required: false
+    default: 'akeyless.io'
+  username-key:
+    description: 'Optional JSON field name inside the cert secret to use as username'
+    required: false
+  password-key:
+    description: 'Optional JSON field name inside the cert secret to use as password'
+    required: false
+
+outputs:
+  username:
+    description: 'Parsed username from the cert secret'
+    value: ${{ steps.parse-creds.outputs.username }}
+  password:
+    description: 'Parsed password from the cert secret'
+    value: ${{ steps.parse-creds.outputs.password }}
+
+runs:
+  using: composite
+  steps:
+    # ── Step 1: Get GitHub OIDC token via the proper core.getIDToken() API ──
+    # Using actions/github-script is the only reliable way to get an OIDC JWT
+    # in composite actions on self-hosted runners — raw curl against
+    # ACTIONS_ID_TOKEN_REQUEST_URL returns 401 in this context.
+    - name: Get GitHub OIDC token
+      id: oidc
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const audience = '${{ inputs.oidc-audience }}';
+          const token = await core.getIDToken(audience);
+          core.setSecret(token);
+          core.setOutput('jwt', token);
+
+    - name: Fetch and parse Akeyless credentials
+      id: parse-creds
+      shell: bash
+      env:
+        AKEYLESS_ACCESS_ID: ${{ inputs.akeyless-access-id }}
+        AKEYLESS_API_URL: ${{ inputs.akeyless-api-url }}
+        OIDC_JWT: ${{ steps.oidc.outputs.jwt }}
+        CERT_PATH: ${{ inputs.cert-path }}
+        SECRET_VERSION: ${{ inputs.secret-version }}
+        USERNAME_KEY: ${{ inputs.username-key }}
+        PASSWORD_KEY: ${{ inputs.password-key }}
+      run: |
+        set -euo pipefail
+
+        # ── Silence ALL trace output before any secret is handled ────────────
+        { set +x; } 2>/dev/null
+        [[ -n "${BASH_XTRACEFD:-}" ]] && { eval "exec ${BASH_XTRACEFD}>/dev/null"; } 2>/dev/null || true
+
+        # ── 1. Validate OIDC JWT was obtained ────────────────────────────────
+        if [[ -z "${OIDC_JWT:-}" || "${OIDC_JWT}" == "null" ]]; then
+          echo "ERROR: Failed to acquire GitHub OIDC token." >&2
+          echo "Ensure the job has 'permissions: id-token: write'." >&2
+          exit 1
+        fi
+        oidc_jwt="${OIDC_JWT}"
+
+        # ── 2. Authenticate to Akeyless ──────────────────────────────────────
+        akeyless_token=$(curl -sSfL -X POST "${AKEYLESS_API_URL}/auth" \
+          -H "Content-Type: application/json" \
+          -d "{\"access-id\":\"${AKEYLESS_ACCESS_ID}\",\"access-type\":\"jwt\",\"jwt\":\"${oidc_jwt}\"}" \
+          | jq -r '.token')
+
+        if [[ -z "${akeyless_token}" || "${akeyless_token}" == "null" ]]; then
+          echo "ERROR: Akeyless authentication failed." >&2
+          exit 1
+        fi
+        printf '::add-mask::%s\n' "${akeyless_token}"
+
+        # ── 3. Fetch the secret — write directly to a temp file ──────────────
+        _secret_file=$(mktemp)
+        chmod 600 "${_secret_file}"
+
+        curl -sSfL -X POST "${AKEYLESS_API_URL}/get-secret-value" \
+          -H "Content-Type: application/json" \
+          -d "{\"token\":\"${akeyless_token}\",\"names\":[\"${CERT_PATH}\"],\"version\":${SECRET_VERSION}}" \
+          | jq -r ".\"${CERT_PATH}\"" \
+          > "${_secret_file}"
+
+        if [[ ! -s "${_secret_file}" ]]; then
+          echo "ERROR: Secret is empty for path ${CERT_PATH}." >&2
+          rm -f "${_secret_file}"
+          exit 1
+        fi
+
+        # ── 4. Unwrap any double-encoding ────────────────────────────────────
+        _cert_file=$(mktemp)
+        chmod 600 "${_cert_file}"
+
+        jq -c '
+          def unwrap:
+            if type == "string" then (try fromjson catch .)
+            elif type == "object" and has("value")        then .value        | unwrap
+            elif type == "object" and has("secret_value") then .secret_value | unwrap
+            elif type == "object" and has("data")         then .data         | unwrap
+            else . end;
+          unwrap
+        ' "${_secret_file}" > "${_cert_file}"
+
+        # ── 5. Mask every scalar value BEFORE any output is written ──────────
+        while IFS= read -r _v; do
+          [[ -n "${_v}" && "${_v}" != "null" ]] && printf '::add-mask::%s\n' "${_v}"
+        done < <(jq -r '.. | scalars' "${_cert_file}")
+
+        # ── 6. Extract the specific fields needed by the test suite ──────────
+        _username=$(jq -r --arg ukey "${USERNAME_KEY:-}" '
+          (if ($ukey // "") != "" then .[$ukey] else empty end) //
+          .username // .userName // .user // empty
+        ' "${_cert_file}" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+
+        _password=$(jq -r --arg pkey "${PASSWORD_KEY:-}" '
+          (if ($pkey // "") != "" then .[$pkey] else empty end) //
+          .password // .pwd // empty
+        ' "${_cert_file}" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+
+        rm -f "${_secret_file}" "${_cert_file}"
+
+        if [[ -z "${_username}" || -z "${_password}" ]]; then
+          echo "ERROR: Could not resolve credentials from the secret. Please provide an explicit username-key and password-key in your workflow if your secret keys are not named 'username' and 'password'." >&2
+          exit 1
+        fi
+
+        printf '::add-mask::%s\n' "${_username}"
+        printf '::add-mask::%s\n' "${_password}"
+
+        echo "✅ Credentials resolved successfully"
+
+        # ── 7. Write to action outputs ────────────────────────────────────────
+        printf 'username=%s\n' "${_username}" >> "${GITHUB_OUTPUT}"
+        printf 'password=%s\n' "${_password}" >> "${GITHUB_OUTPUT}"

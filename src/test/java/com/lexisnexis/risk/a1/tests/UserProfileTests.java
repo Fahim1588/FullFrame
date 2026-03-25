@@ -115,7 +115,7 @@ public class UserProfileTests extends BaseTest {
     @Test(groups = {"regression", "patch2", "advanced"}, priority = 1)
     public void GOVPS29072() {
         SoftAssert sa = new SoftAssert();
-        data = DataRetriever.getSheetData(returnData("GOVPS_29072", "UserProfile"));
+        data = DataRetriever.getSheetData(returnData("GOVPS_29072", "UserProfileTest"));
         if (driver != null && !data.isEmpty()) {
             logger.createTestCase("GOVPS_29072",
                     "[A1] - Account Credentials");
